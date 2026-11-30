@@ -20,7 +20,7 @@ env:
 jobs:
   verify:
     name: Lint, typecheck, unit & migration checks
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@v4
 
@@ -60,7 +60,7 @@ jobs:
 
   build:
     name: Production build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     needs: verify
     steps:
       - uses: actions/checkout@v4
@@ -84,7 +84,7 @@ jobs:
 
   migrations-ephemeral:
     name: Ephemeral Postgres migration apply
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     needs: verify
     services:
       postgres:
@@ -116,7 +116,7 @@ jobs:
 
   e2e:
     name: Playwright smoke & accessibility
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     needs: build
     steps:
       - uses: actions/checkout@v4

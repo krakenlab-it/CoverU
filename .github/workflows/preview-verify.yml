@@ -19,7 +19,7 @@ permissions:
 jobs:
   discover:
     name: Discover preview URL
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     outputs:
       preview_url: ${{ steps.discover.outputs.preview_url }}
       skipped: ${{ steps.discover.outputs.skipped }}
@@ -83,7 +83,7 @@ jobs:
 
   smoke:
     name: Smoke test preview deployment
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     needs: discover
     if: needs.discover.outputs.skipped != 'true' && needs.discover.outputs.preview_url != ''
     steps:
