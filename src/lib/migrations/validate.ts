@@ -228,7 +228,7 @@ export function validatePhase1Requirements(files: string[]): MigrationIssue[] {
   return issues;
 }
 
-export const PLAN_CONDITIONS_MIGRATION = "20261119100000_plan_conditions.sql";
+export const PLAN_CONDITIONS_MIGRATION = "20261201100000_plan_conditions.sql";
 
 export const PLAN_CONDITION_TABLES = [
   "plan_deductibles",
