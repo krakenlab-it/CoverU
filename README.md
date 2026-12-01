@@ -99,7 +99,7 @@ RLS: lectura pública del catálogo publicado; aislamiento por organización en 
 
 ## Quote version pins
 
-A proposal must be reproducible after a new tariff loads. `quotes` already carried `plan_version_id` (the quoted plan version) and `tariff_id` (plan-level tariff link); migration `20261119110000_quotes_version_refs.sql` adds the two explicit version references:
+A proposal must be reproducible after a new tariff loads. `quotes` already carried `plan_version_id` (the quoted plan version) and `tariff_id` (plan-level tariff link); migration `20261201110000_quotes_version_refs.sql` adds the two explicit version references:
 
 | Column | References | Meaning |
 |--------|------------|---------|

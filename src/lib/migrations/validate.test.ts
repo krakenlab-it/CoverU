@@ -104,12 +104,15 @@ describe("quote version refs migration (KAN-231)", () => {
   const files = listMigrationFiles();
   const content = readFileSync(join(MIGRATIONS_DIR, QUOTE_VERSION_REFS_MIGRATION), "utf-8");
 
-  it("is the only quote version refs migration and sorts after plan conditions", () => {
+  it("is the only quote version refs migration and sorts after plan conditions and the health-data access log", () => {
     expect(files.filter((f) => f.includes("quotes_version_refs"))).toEqual([
       QUOTE_VERSION_REFS_MIGRATION,
     ]);
     expect(files.indexOf(QUOTE_VERSION_REFS_MIGRATION)).toBeGreaterThan(
       files.indexOf(PLAN_CONDITIONS_MIGRATION),
+    );
+    expect(files.indexOf(QUOTE_VERSION_REFS_MIGRATION)).toBeGreaterThan(
+      files.indexOf("20261119140000_health_data_access_log.sql"),
     );
   });
 

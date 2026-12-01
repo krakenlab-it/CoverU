@@ -356,7 +356,7 @@ export function validatePlanConditionsSchema(files: string[]): MigrationIssue[] 
   return issues;
 }
 
-export const QUOTE_VERSION_REFS_MIGRATION = "20261119110000_quotes_version_refs.sql";
+export const QUOTE_VERSION_REFS_MIGRATION = "20261201110000_quotes_version_refs.sql";
 
 export const QUOTE_VERSION_REF_COLUMNS = [
   "tariff_version_id",
