@@ -8,7 +8,7 @@ import {
 } from "@/lib/migrations/validate";
 import { detectSchemaTypeScriptDrift } from "@/lib/migrations/schema-drift";
 
-const FILE = "20261119130000_funnel_events.sql";
+const FILE = "20261201130000_funnel_events.sql";
 const content = readFileSync(join(MIGRATIONS_DIR, FILE), "utf-8");
 /** DDL only: comment lines explain the rationale and should not affect assertions. */
 const ddl = content
@@ -21,7 +21,10 @@ describe("funnel events migration", () => {
     const files = listMigrationFiles();
     expect(files).toContain(FILE);
     expect(files.indexOf(FILE)).toBeGreaterThan(
-      files.indexOf("20261119120000_leads_qualification.sql"),
+      files.indexOf("20261201120000_leads_qualification.sql"),
+    );
+    expect(files.indexOf(FILE)).toBeGreaterThan(
+      files.indexOf("20261119140000_health_data_access_log.sql"),
     );
     expect(validateAllMigrations()).toEqual([]);
   });
