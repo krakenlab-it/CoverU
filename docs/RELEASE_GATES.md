@@ -103,6 +103,7 @@ These modules validate contracts only — they do not implement Mike's cleaning 
 - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `API_KEY_PEPPER`
+- `HEALTH_DATA_ENCRYPTION_KEY` (server-only keyring, `<keyId>:<32-byte secret>`, comma-separated to rotate; see Health data below)
 - `API_RATE_LIMIT`
 - `API_RATE_WINDOW_MS`
 - `COVERAGE_QA_PROVIDER`
@@ -110,6 +111,14 @@ These modules validate contracts only — they do not implement Mike's cleaning 
 - `E2E_TEST_USER_PASSWORD` (staging E2E only — optional)
 - `OPENAI_API_KEY`
 - `COVERAGE_QA_MODEL`
+
+## Health data (LOPDP, KAN-252)
+
+Shipped in #42 (`0c386aa`, 27 Nov 2026). Building blocks only: no health columns exist yet (KAN-241 client file and KAN-242 application are still blocked).
+
+- **Field encryption:** `src/lib/health/encryption.ts` encrypts health fields with AES-256-GCM, bound to organization, resource and field. Keys come from `HEALTH_DATA_ENCRYPTION_KEY` (server-only, never a feature flag, never in client code). To rotate, add a new key id first and keep the old one until every record is re-encrypted.
+- **Access log:** `public.health_data_access_log` (migration `20261119140000_health_data_access_log.sql`) records who viewed which health fields and when, never the field values. It is append-only: RLS allows org admins to SELECT and service role to INSERT/SELECT, and triggers block UPDATE, DELETE and TRUNCATE for every role, including service role. Server code writes the log entry before it decrypts (`src/lib/health/access-log*.ts`, `view.ts`).
+- **Production:** the access-log migration was applied by hand to Cover-U-DB on 27 Nov 2026, recorded under history version `20261127160057` (same as earlier migrations, the history version is the apply time, not the filename). Set `HEALTH_DATA_ENCRYPTION_KEY` in Vercel Production before any feature that stores health data goes live.
 
 ## Ownership
 
