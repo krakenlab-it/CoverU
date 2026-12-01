@@ -34,11 +34,11 @@ describe("plan conditions migration (KAN-230)", () => {
   const files = listMigrationFiles();
   const content = readFileSync(join(MIGRATIONS_DIR, PLAN_CONDITIONS_MIGRATION), "utf-8");
 
-  it("is the only plan conditions migration and sorts after the orphan-read restriction", () => {
+  it("is the only plan conditions migration and sorts after the health-data access log", () => {
     const planConditionFiles = files.filter((f) => f.includes("plan_conditions"));
     expect(planConditionFiles).toEqual([PLAN_CONDITIONS_MIGRATION]);
     expect(files.indexOf(PLAN_CONDITIONS_MIGRATION)).toBeGreaterThan(
-      files.indexOf("20260924120000_restrict_orphan_quote_and_log_reads.sql"),
+      files.indexOf("20261119140000_health_data_access_log.sql"),
     );
   });
 
