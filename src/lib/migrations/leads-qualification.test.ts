@@ -8,13 +8,16 @@ import {
 } from "@/lib/migrations/validate";
 import { detectSchemaTypeScriptDrift } from "@/lib/migrations/schema-drift";
 
-const FILE = "20261119120000_leads_qualification.sql";
+const FILE = "20261201120000_leads_qualification.sql";
 const content = readFileSync(join(MIGRATIONS_DIR, FILE), "utf-8");
 
 describe("leads qualification migration", () => {
   it("uses the reserved filename and stays in timestamp order", () => {
     const files = listMigrationFiles();
     expect(files).toContain(FILE);
+    expect(files.indexOf(FILE)).toBeGreaterThan(
+      files.indexOf("20261119140000_health_data_access_log.sql"),
+    );
     expect(validateAllMigrations()).toEqual([]);
   });
 
