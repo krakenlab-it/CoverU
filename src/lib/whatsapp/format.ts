@@ -1,7 +1,9 @@
 import type { CoverageAgentAnswer } from "@/lib/coverage/agent/types";
 import type { ParsedQuestion } from "@/lib/coverage/question-parser";
+import type { PlanMatchOption } from "@/lib/whatsapp/store";
 
 const MAX_WHATSAPP_REPLY_LENGTH = 900;
+const MAX_LISTED_PLANS = 5;
 
 const HANDOFF_REQUEST_PATTERN =
   /\b(hablar\s+con\s+(?:un|una)?\s*asesor(?:a)?|quiero\s+(?:un|una)?\s*asesor(?:a)?|pasar(?:me)?\s+con\s+(?:un|una)?\s*asesor(?:a)?|agente\s+humano|persona\s+real|ayuda\s+humana|contactar\s+(?:a\s+)?(?:un|una)?\s*asesor(?:a)?)\b/i;
@@ -59,6 +61,36 @@ export function toWhatsAppPlainText(input: string): string {
   return `${cleaned.slice(0, MAX_WHATSAPP_REPLY_LENGTH - 1).trimEnd()}…`;
 }
 
+function formatPlanOptionLabel(option: PlanMatchOption): string {
+  return option.insurerName
+    ? `${option.planName} (${option.insurerName})`
+    : option.planName;
+}
+
+export function formatPlanClarificationPrompt(
+  options: PlanMatchOption[],
+  mode: "ambiguous" | "none",
+): string {
+  if (options.length === 0) {
+    return WHATSAPP_ABSTAIN_REPLY;
+  }
+
+  const listed = options
+    .slice(0, MAX_LISTED_PLANS)
+    .map(formatPlanOptionLabel)
+    .join(", ");
+
+  if (mode === "ambiguous") {
+    return toWhatsAppPlainText(
+      `Encontré más de un plan que coincide: ${listed}. ¿Cuál de estos planes quieres consultar? ${ASESOR_OFFER}`,
+    );
+  }
+
+  return toWhatsAppPlainText(
+    `¿Sobre qué plan deseas consultar? Puedes indicarme el nombre del plan (por ejemplo: ${listed}). ${ASESOR_OFFER}`,
+  );
+}
+
 function formatMissingQuotePrompt(slots: ParsedQuestion): string {
   const missing: string[] = [];
   if (slots.age == null) missing.push("edad");
@@ -109,8 +141,7 @@ export function formatWhatsAppReply(
     answer.status === "unknown" &&
     (slots.intent === "price_quote" || slots.intent === "compare_ages")
   ) {
-    const missing =
-      slots.age == null || !slots.gender || !slots.region;
+    const missing = slots.age == null || !slots.gender || !slots.region;
     if (missing) {
       return formatMissingQuotePrompt(slots);
     }
@@ -126,10 +157,7 @@ export function formatWhatsAppReply(
     return WHATSAPP_ABSTAIN_REPLY;
   }
 
-  if (
-    answer.status === "conditional" ||
-    answer.status === "not_covered"
-  ) {
+  if (answer.status === "conditional" || answer.status === "not_covered") {
     return toWhatsAppPlainText(`${plain} ${ASESOR_OFFER}`);
   }
 

@@ -6,10 +6,16 @@ import type {
 } from "@/lib/coverage/agent/types";
 import type { AgentContext } from "@/lib/coverage/qa-agent";
 import type { Tariff } from "@/lib/types/database";
-import { handleWhatsAppMessage } from "@/lib/whatsapp/agent";
+import {
+  handleWhatsAppMessage,
+  WHATSAPP_IN_FLIGHT_WINDOW_MS,
+  WhatsAppMessageInFlightError,
+} from "@/lib/whatsapp/agent";
 import { toWhatsAppPlainText } from "@/lib/whatsapp/format";
 import {
+  resolvePlanSelection,
   WHATSAPP_CONTEXT_TURNS,
+  type PlanVersionCandidate,
   type WhatsAppStore,
   type WhatsAppThread,
 } from "@/lib/whatsapp/store";
@@ -21,12 +27,31 @@ interface StoredMessage {
   messageId?: string;
   replyToMessageId?: string;
   providerTimestamp?: string;
+  createdAt: string;
 }
+
+const DEFAULT_CANDIDATES: PlanVersionCandidate[] = [
+  {
+    id: "pv-1",
+    is_demo: false,
+    plan: {
+      id: "plan-1",
+      name: "Plan Salud Total",
+      is_demo: false,
+      insurer: { name: "Aseguradora Ecuador", is_demo: false },
+    },
+  },
+];
 
 class InMemoryWhatsAppStore implements WhatsAppStore {
   threads = new Map<string, WhatsAppThread>();
   messages: StoredMessage[] = [];
-  activePlanVersionId: string | null = "pv-1";
+  candidates: PlanVersionCandidate[] = DEFAULT_CANDIDATES;
+  clockMs = Date.parse("2026-12-03T17:00:00.000Z");
+
+  nowIso(): string {
+    return new Date(this.clockMs).toISOString();
+  }
 
   async findInboundMessage(messageId: string) {
     const inbound = this.messages.find(
@@ -40,7 +65,8 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
       );
     return {
       threadId: inbound.threadId,
-      replyText: reply?.text ?? null,
+      createdAt: inbound.createdAt,
+      replyText: reply ? reply.text : null,
     };
   }
 
@@ -88,8 +114,24 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
       text: input.text,
       messageId: input.messageId,
       providerTimestamp: input.providerTimestamp,
+      createdAt: this.nowIso(),
     });
     return { inserted: true, duplicate: false };
+  }
+
+  async touchInboundMessage(messageId: string) {
+    const target = this.messages.find(
+      (m) => m.role === "user" && m.messageId === messageId,
+    );
+    if (target) {
+      target.createdAt = this.nowIso();
+    }
+  }
+
+  async deleteUserMessage(messageId: string) {
+    this.messages = this.messages.filter(
+      (m) => !(m.role === "user" && m.messageId === messageId),
+    );
   }
 
   async insertAssistantMessage(input: {
@@ -102,6 +144,7 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
       role: "assistant",
       text: input.text,
       replyToMessageId: input.replyToMessageId,
+      createdAt: this.nowIso(),
     });
   }
 
@@ -121,8 +164,11 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
       .map((m) => m.text);
   }
 
-  async resolveActivePlanVersion() {
-    return this.activePlanVersionId;
+  async resolveActivePlanVersion(input: {
+    preferredPlanVersionId: string | null;
+    text: string;
+  }) {
+    return resolvePlanSelection(this.candidates, input);
   }
 }
 
@@ -225,7 +271,7 @@ function createHarnessRunner(ctx: AgentContext) {
 }
 
 describe("WhatsApp agent orchestration", () => {
-  it("dedupes repeated message_id and returns stored reply without re-running agent", async () => {
+  it("returns stored reply without re-running agent when duplicate message_id already has an assistant reply", async () => {
     const store = new InMemoryWhatsAppStore();
     const { answerCoverage, persistRun } = createHarnessRunner(
       buildContext(FIXTURE_TARIFFS),
@@ -234,7 +280,7 @@ describe("WhatsApp agent orchestration", () => {
     const payload = {
       from: "+593991112233",
       message_id: "wamid.dup-1",
-      text: "Precio para hombre 35 Costa titular",
+      text: "Precio Plan Salud Total para hombre 35 Costa titular",
       timestamp: "2026-12-03T17:00:00.000Z",
     };
 
@@ -242,11 +288,13 @@ describe("WhatsApp agent orchestration", () => {
       store,
       answerCoverage,
       persistRun,
+      now: () => store.clockMs,
     });
     const second = await handleWhatsAppMessage(payload, "req-2", {
       store,
       answerCoverage,
       persistRun,
+      now: () => store.clockMs,
     });
 
     expect(first.reply).toMatch(/\$92[,.]50/);
@@ -254,6 +302,102 @@ describe("WhatsApp agent orchestration", () => {
     expect(answerCoverage).toHaveBeenCalledTimes(1);
     expect(
       store.messages.filter((m) => m.messageId === "wamid.dup-1"),
+    ).toHaveLength(1);
+  });
+
+  it("reprocesses on retry after a failed run instead of returning empty reply forever", async () => {
+    const store = new InMemoryWhatsAppStore();
+    const { answerCoverage: realRunner, persistRun } = createHarnessRunner(
+      buildContext(FIXTURE_TARIFFS),
+    );
+    const flakyAnswer = vi
+      .fn<(input: CoverageQaInput) => Promise<CoverageAgentAnswer | null>>()
+      .mockRejectedValueOnce(new Error("transient provider failure"))
+      .mockImplementationOnce(realRunner);
+
+    const payload = {
+      from: "+593991112244",
+      message_id: "wamid.retry-fail-1",
+      text: "Precio Plan Salud Total para hombre 35 Costa titular",
+      timestamp: "2026-12-03T17:00:00.000Z",
+    };
+
+    await expect(
+      handleWhatsAppMessage(payload, "req-fail-1", {
+        store,
+        answerCoverage: flakyAnswer,
+        persistRun,
+        now: () => store.clockMs,
+      }),
+    ).rejects.toThrow("transient provider failure");
+
+    // Retry immediately with the same message_id -> reprocesses and succeeds
+    const retried = await handleWhatsAppMessage(payload, "req-fail-2", {
+      store,
+      answerCoverage: flakyAnswer,
+      persistRun,
+      now: () => store.clockMs,
+    });
+
+    expect(retried.reply).toMatch(/\$92[,.]50/);
+    expect(flakyAnswer).toHaveBeenCalledTimes(2);
+    expect(
+      store.messages.filter((m) => m.messageId === "wamid.retry-fail-1"),
+    ).toHaveLength(1);
+    expect(
+      store.messages.filter(
+        (m) =>
+          m.role === "assistant" && m.replyToMessageId === "wamid.retry-fail-1",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("returns 409 WhatsAppMessageInFlightError when a recent run has no reply yet, then reprocesses once stale", async () => {
+    const store = new InMemoryWhatsAppStore();
+    const thread = await store.upsertThread("+593991112255");
+    // Simulate a process that persisted the inbound message and is still running (or crashed before cleanup)
+    await store.insertUserMessage({
+      threadId: thread.id,
+      messageId: "wamid.inflight-1",
+      text: "Precio Plan Salud Total para hombre 35 Costa titular",
+      providerTimestamp: "2026-12-03T17:00:00.000Z",
+    });
+
+    const { answerCoverage, persistRun } = createHarnessRunner(
+      buildContext(FIXTURE_TARIFFS),
+    );
+    const payload = {
+      from: "+593991112255",
+      message_id: "wamid.inflight-1",
+      text: "Precio Plan Salud Total para hombre 35 Costa titular",
+      timestamp: "2026-12-03T17:00:00.000Z",
+    };
+
+    // 5 seconds later: still in flight -> 409
+    store.clockMs += 5_000;
+    await expect(
+      handleWhatsAppMessage(payload, "req-inflight-1", {
+        store,
+        answerCoverage,
+        persistRun,
+        now: () => store.clockMs,
+      }),
+    ).rejects.toBeInstanceOf(WhatsAppMessageInFlightError);
+    expect(answerCoverage).not.toHaveBeenCalled();
+
+    // Past the in-flight window: stale run -> reprocess and return real reply
+    store.clockMs += WHATSAPP_IN_FLIGHT_WINDOW_MS;
+    const recovered = await handleWhatsAppMessage(payload, "req-inflight-2", {
+      store,
+      answerCoverage,
+      persistRun,
+      now: () => store.clockMs,
+    });
+
+    expect(recovered.reply).toMatch(/\$92[,.]50/);
+    expect(answerCoverage).toHaveBeenCalledTimes(1);
+    expect(
+      store.messages.filter((m) => m.messageId === "wamid.inflight-1"),
     ).toHaveLength(1);
   });
 
@@ -274,7 +418,7 @@ describe("WhatsApp agent orchestration", () => {
         timestamp: "2026-12-03T17:05:00.000Z",
       },
       "req-handoff",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
 
     expect(res).toEqual({ reply: "" });
@@ -285,7 +429,7 @@ describe("WhatsApp agent orchestration", () => {
       ),
     ).toBe(true);
 
-    // Repeated message_id on handoff turn still returns empty reply
+    // Repeated message_id on handoff turn still returns empty reply (never 409)
     const repeated = await handleWhatsAppMessage(
       {
         from: "+593992223344",
@@ -294,9 +438,101 @@ describe("WhatsApp agent orchestration", () => {
         timestamp: "2026-12-03T17:05:00.000Z",
       },
       "req-handoff-dup",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
     expect(repeated).toEqual({ reply: "" });
+  });
+
+  it("asks which plan instead of falling back to candidates[0] when no plan is named", async () => {
+    const store = new InMemoryWhatsAppStore();
+    store.candidates = [
+      {
+        id: "pv-a",
+        is_demo: false,
+        plan: {
+          id: "plan-a",
+          name: "Plan Esencial",
+          is_demo: false,
+          insurer: { name: "SaludSA", is_demo: false },
+        },
+      },
+      {
+        id: "pv-b",
+        is_demo: false,
+        plan: {
+          id: "plan-b",
+          name: "Plan Integral",
+          is_demo: false,
+          insurer: { name: "Humana", is_demo: false },
+        },
+      },
+    ];
+    const { answerCoverage, persistRun } = createHarnessRunner(
+      buildContext(FIXTURE_TARIFFS),
+    );
+
+    const res = await handleWhatsAppMessage(
+      {
+        from: "+593993330001",
+        message_id: "wamid.noplan-named",
+        text: "Precio para hombre de 35 años en Costa",
+        timestamp: "2026-12-03T17:08:00.000Z",
+      },
+      "req-noplan-named",
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
+    );
+
+    expect(answerCoverage).not.toHaveBeenCalled();
+    expect(res.reply).toContain("Plan Esencial");
+    expect(res.reply).toContain("Plan Integral");
+    expect(res.reply).not.toMatch(/\$\d/);
+    expect(persistRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks user to choose when insurer substring matches multiple plans instead of picking the first", async () => {
+    const store = new InMemoryWhatsAppStore();
+    store.candidates = [
+      {
+        id: "pv-saludsa-1",
+        is_demo: false,
+        plan: {
+          id: "plan-saludsa-1",
+          name: "Plan Esencial",
+          is_demo: false,
+          insurer: { name: "SaludSA", is_demo: false },
+        },
+      },
+      {
+        id: "pv-saludsa-2",
+        is_demo: false,
+        plan: {
+          id: "plan-saludsa-2",
+          name: "Plan Ejecutivo",
+          is_demo: false,
+          insurer: { name: "SaludSA", is_demo: false },
+        },
+      },
+    ];
+    const { answerCoverage, persistRun } = createHarnessRunner(
+      buildContext(FIXTURE_TARIFFS),
+    );
+
+    const res = await handleWhatsAppMessage(
+      {
+        from: "+593993330002",
+        message_id: "wamid.ambig-insurer",
+        text: "¿Cuánto cuesta SaludSA para hombre 35 Costa?",
+        timestamp: "2026-12-03T17:09:00.000Z",
+      },
+      "req-ambig-insurer",
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
+    );
+
+    expect(answerCoverage).not.toHaveBeenCalled();
+    expect(res.reply).toContain("Plan Esencial");
+    expect(res.reply).toContain("Plan Ejecutivo");
+    expect(res.reply).not.toMatch(/\$\d/);
+    expect(persistRun).toHaveBeenCalledTimes(1);
   });
 
   it("abstains with zero numbers when no tool data exists and offers advisor", async () => {
@@ -309,11 +545,11 @@ describe("WhatsApp agent orchestration", () => {
       {
         from: "+593993334455",
         message_id: "wamid.abstain-1",
-        text: "¿Cubre cirugía estética o tratamientos experimentales?",
+        text: "¿El Plan Salud Total cubre cirugía estética o tratamientos experimentales?",
         timestamp: "2026-12-03T17:10:00.000Z",
       },
       "req-abstain",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
 
     expect(res.reply).not.toMatch(/\d/);
@@ -322,9 +558,9 @@ describe("WhatsApp agent orchestration", () => {
     expect(persistRun).toHaveBeenCalledTimes(1);
   });
 
-  it("abstains and logs run when no published plan version is available", async () => {
+  it("abstains and logs run when no published non-demo plan version is available", async () => {
     const store = new InMemoryWhatsAppStore();
-    store.activePlanVersionId = null;
+    store.candidates = [];
     const { answerCoverage, persistRun } = createHarnessRunner(
       buildContext([]),
     );
@@ -337,7 +573,7 @@ describe("WhatsApp agent orchestration", () => {
         timestamp: "2026-12-03T17:12:00.000Z",
       },
       "req-noplan",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
 
     expect(res.reply).not.toMatch(/\d/);
@@ -352,23 +588,23 @@ describe("WhatsApp agent orchestration", () => {
       buildContext(FIXTURE_TARIFFS),
     );
 
-    // Turn 1: asks for quote with no dimensions
+    // Turn 1: names plan, asks for quote with no dimensions
     const turn1 = await handleWhatsAppMessage(
       {
         from: "+593994445566",
         message_id: "wamid.quote-1",
-        text: "Hola, quiero cotizar un seguro",
+        text: "Hola, quiero cotizar el Plan Salud Total",
         timestamp: "2026-12-03T17:20:00.000Z",
       },
       "req-q1",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
     expect(turn1.reply.toLowerCase()).toContain("edad");
     expect(turn1.reply.toLowerCase()).toContain("género");
     expect(turn1.reply.toLowerCase()).toContain("región");
     expect(turn1.reply).not.toMatch(/\$\d/);
 
-    // Turn 2: provides age and gender, still missing region
+    // Turn 2: provides age and gender, reuses remembered thread plan, still missing region
     const turn2 = await handleWhatsAppMessage(
       {
         from: "+593994445566",
@@ -377,12 +613,12 @@ describe("WhatsApp agent orchestration", () => {
         timestamp: "2026-12-03T17:21:00.000Z",
       },
       "req-q2",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
     expect(turn2.reply.toLowerCase()).toContain("región");
     expect(turn2.reply).not.toMatch(/\$\d/);
 
-    // Turn 3: provides region -> quotes exact tool price ($92.50)
+    // Turn 3: provides region -> quotes exact tool price ($92.50 / $92,50)
     const turn3 = await handleWhatsAppMessage(
       {
         from: "+593994445566",
@@ -391,7 +627,7 @@ describe("WhatsApp agent orchestration", () => {
         timestamp: "2026-12-03T17:22:00.000Z",
       },
       "req-q3",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
     expect(turn3.reply).toMatch(/\$92[,.]50/);
     expect(turn3.reply).not.toContain("|");
@@ -407,11 +643,11 @@ describe("WhatsApp agent orchestration", () => {
       {
         from: "+593995556677",
         message_id: "wamid.mat-1",
-        text: "¿Este plan incluye maternidad para mujer de 30 años en Sierra?",
+        text: "¿El Plan Salud Total incluye maternidad para mujer de 30 años en Sierra?",
         timestamp: "2026-12-03T17:30:00.000Z",
       },
       "req-mat",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
 
     expect(res.reply.toLowerCase()).toContain("incluye maternidad");
@@ -433,7 +669,7 @@ describe("WhatsApp agent orchestration", () => {
         timestamp: "2026-12-03T17:40:00.000Z",
       },
       "req-a1",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
 
     expect(turn1.reply.toLowerCase()).toContain("asesor");
@@ -448,7 +684,7 @@ describe("WhatsApp agent orchestration", () => {
         timestamp: "2026-12-03T17:41:00.000Z",
       },
       "req-a2",
-      { store, answerCoverage, persistRun },
+      { store, answerCoverage, persistRun, now: () => store.clockMs },
     );
 
     expect(turn2).toEqual({ reply: "" });
@@ -467,11 +703,11 @@ describe("WhatsApp agent orchestration", () => {
         {
           from: phone,
           message_id: `wamid.ctx-${i}`,
-          text: `Consulta número ${i}`,
+          text: `Consulta sobre Plan Salud Total número ${i}`,
           timestamp: `2026-12-03T17:${String(i).padStart(2, "0")}:00.000Z`,
         },
         `req-ctx-${i}`,
-        { store, answerCoverage, persistRun },
+        { store, answerCoverage, persistRun, now: () => store.clockMs },
       );
     }
 

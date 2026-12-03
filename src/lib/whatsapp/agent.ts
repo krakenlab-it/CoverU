@@ -9,6 +9,7 @@ import type {
   CoverageQaTurn,
 } from "@/lib/coverage/agent/types";
 import {
+  formatPlanClarificationPrompt,
   formatWhatsAppReply,
   isHandoffRequest,
   WHATSAPP_HANDOFF_CONFIRMATION,
@@ -22,6 +23,18 @@ import {
   type WhatsAppStore,
 } from "@/lib/whatsapp/store";
 
+export const WHATSAPP_IN_FLIGHT_WINDOW_MS = 30_000;
+
+export class WhatsAppMessageInFlightError extends Error {
+  readonly status = 409;
+  readonly code = "message_in_flight";
+
+  constructor(message = "Mensaje en proceso, intenta nuevamente") {
+    super(message);
+    this.name = "WhatsAppMessageInFlightError";
+  }
+}
+
 export interface WhatsAppAgentDeps {
   store: WhatsAppStore;
   answerCoverage?: (
@@ -32,6 +45,18 @@ export interface WhatsAppAgentDeps {
     answer: CoverageAgentAnswer,
   ) => Promise<void>;
   contextTurns?: number;
+  inFlightWindowMs?: number;
+  now?: () => number;
+}
+
+function isMessageInFlight(
+  createdAtIso: string,
+  nowMs: number,
+  windowMs: number,
+): boolean {
+  const createdMs = Date.parse(createdAtIso);
+  if (Number.isNaN(createdMs)) return false;
+  return nowMs - createdMs < windowMs;
 }
 
 function buildSyntheticRunAnswer(args: {
@@ -77,125 +102,194 @@ export async function handleWhatsAppMessage(
   requestId: string,
   deps: WhatsAppAgentDeps,
 ): Promise<WhatsAppAgentResponse> {
-  const started = Date.now();
+  const now = deps.now ?? Date.now;
+  const started = now();
   const { store } = deps;
   const answerCoverage = deps.answerCoverage ?? answerCoverageQuestion;
   const persistRun = deps.persistRun ?? persistCoverageAgentRun;
   const contextTurns = deps.contextTurns ?? WHATSAPP_CONTEXT_TURNS;
+  const inFlightWindowMs =
+    deps.inFlightWindowMs ?? WHATSAPP_IN_FLIGHT_WINDOW_MS;
 
-  // 1. Idempotent dedupe on message_id
+  // 1. Check whether this message_id was already recorded.
+  // Only treat as a completed duplicate when an assistant reply already exists.
   const existing = await store.findInboundMessage(payload.message_id);
-  if (existing) {
-    return { reply: existing.replyText ?? "" };
+  if (existing && existing.replyText !== null) {
+    return { reply: existing.replyText };
   }
 
   // 2. Ensure thread exists for phone (`from`)
   const thread = await store.upsertThread(payload.from);
 
-  // 3. Persist inbound message (race-safe dedupe on unique violation)
-  const inserted = await store.insertUserMessage({
-    threadId: thread.id,
-    messageId: payload.message_id,
-    text: payload.text,
-    providerTimestamp: payload.timestamp,
-  });
+  // 3. Acquire or reclaim the inbound message row
+  if (existing) {
+    if (thread.human_handoff) {
+      return { reply: "" };
+    }
+    if (isMessageInFlight(existing.createdAt, now(), inFlightWindowMs)) {
+      throw new WhatsAppMessageInFlightError();
+    }
+    // Stale/abandoned prior run: reclaim timestamp and reprocess
+    await store.touchInboundMessage(payload.message_id);
+  } else {
+    const inserted = await store.insertUserMessage({
+      threadId: thread.id,
+      messageId: payload.message_id,
+      text: payload.text,
+      providerTimestamp: payload.timestamp,
+    });
 
-  if (inserted.duplicate) {
-    const deduped = await store.findInboundMessage(payload.message_id);
-    return { reply: deduped?.replyText ?? "" };
+    if (inserted.duplicate) {
+      const deduped = await store.findInboundMessage(payload.message_id);
+      if (deduped && deduped.replyText !== null) {
+        return { reply: deduped.replyText };
+      }
+      if (thread.human_handoff) {
+        return { reply: "" };
+      }
+      if (
+        !deduped ||
+        isMessageInFlight(deduped.createdAt, now(), inFlightWindowMs)
+      ) {
+        throw new WhatsAppMessageInFlightError();
+      }
+      await store.touchInboundMessage(payload.message_id);
+    }
   }
 
-  // 4. Human handoff active -> store inbound only, return empty reply
+  // 4. Human handoff active -> inbound message stored, return empty reply
   if (thread.human_handoff) {
     return { reply: "" };
   }
 
-  // 5. Explicit user request for an advisor -> enable human handoff
-  if (isHandoffRequest(payload.text)) {
-    await store.setThreadHandoff(thread.id, true);
-    const reply = WHATSAPP_HANDOFF_CONFIRMATION;
+  try {
+    // 5. Explicit user request for an advisor -> enable human handoff
+    if (isHandoffRequest(payload.text)) {
+      await store.setThreadHandoff(thread.id, true);
+      const reply = WHATSAPP_HANDOFF_CONFIRMATION;
+      await persistRun(
+        {
+          question: payload.text,
+          requestId,
+          planVersionId: thread.last_plan_version_id ?? undefined,
+        },
+        buildSyntheticRunAnswer({
+          requestId,
+          answer: reply,
+          abstained: false,
+          status: "completed",
+          eventType: "whatsapp_human_handoff",
+          eventMessage: "Usuario solicitó hablar con un asesor",
+          durationMs: Math.max(0, now() - started),
+        }),
+      );
+      await store.insertAssistantMessage({
+        threadId: thread.id,
+        replyToMessageId: payload.message_id,
+        text: reply,
+      });
+      return { reply };
+    }
+
+    // 6. Load last N turns of user history for slot memory
+    const priorTexts = await store.getRecentUserMessages(
+      thread.id,
+      contextTurns,
+      payload.message_id,
+    );
+    const history: CoverageQaTurn[] = priorTexts.map((question) => ({
+      question,
+    }));
+    const slots = mergeQuestionSlots(history, payload.text);
+
+    // 7. Resolve active published non-demo plan version (never falls back arbitrarily)
+    const resolution = await store.resolveActivePlanVersion({
+      preferredPlanVersionId: thread.last_plan_version_id,
+      text: payload.text,
+    });
+
+    if (resolution.status !== "matched") {
+      const reply =
+        resolution.status === "ambiguous"
+          ? formatPlanClarificationPrompt(resolution.options, "ambiguous")
+          : formatPlanClarificationPrompt(resolution.availablePlans, "none");
+
+      await persistRun(
+        {
+          question: payload.text,
+          history,
+          requestId,
+        },
+        buildSyntheticRunAnswer({
+          requestId,
+          answer: reply,
+          abstained: true,
+          status: "abstained",
+          eventType:
+            resolution.status === "ambiguous"
+              ? "whatsapp_ambiguous_plan"
+              : "whatsapp_no_plan_selected",
+          eventMessage:
+            resolution.status === "ambiguous"
+              ? "Más de un plan publicado coincide con la consulta"
+              : "No se especificó un plan publicado para responder",
+          durationMs: Math.max(0, now() - started),
+        }),
+      );
+
+      await store.insertAssistantMessage({
+        threadId: thread.id,
+        replyToMessageId: payload.message_id,
+        text: reply,
+      });
+      return { reply };
+    }
+
+    const answer = await answerCoverage({
+      planVersionId: resolution.planVersionId,
+      question: payload.text,
+      history,
+      requestId,
+    });
+
+    if (answer && resolution.planVersionId !== thread.last_plan_version_id) {
+      await store.setThreadPlanVersion(thread.id, resolution.planVersionId);
+    }
+
+    // 8. Format WhatsApp-friendly Spanish plain text with strict abstain guard
+    const reply = formatWhatsAppReply(answer, slots);
+
+    if (!answer) {
+      await persistRun(
+        {
+          question: payload.text,
+          history,
+          requestId,
+          planVersionId: resolution.planVersionId,
+        },
+        buildSyntheticRunAnswer({
+          requestId,
+          answer: reply,
+          abstained: true,
+          status: "abstained",
+          eventType: "whatsapp_no_plan_context",
+          eventMessage: "No se pudo cargar el contexto del plan publicado",
+          durationMs: Math.max(0, now() - started),
+        }),
+      );
+    }
+
+    // 9. Persist assistant reply
     await store.insertAssistantMessage({
       threadId: thread.id,
       replyToMessageId: payload.message_id,
       text: reply,
     });
-    await persistRun(
-      {
-        question: payload.text,
-        requestId,
-        planVersionId: thread.last_plan_version_id ?? undefined,
-      },
-      buildSyntheticRunAnswer({
-        requestId,
-        answer: reply,
-        abstained: false,
-        status: "completed",
-        eventType: "whatsapp_human_handoff",
-        eventMessage: "Usuario solicitó hablar con un asesor",
-        durationMs: Date.now() - started,
-      }),
-    );
+
     return { reply };
+  } catch (err) {
+    // Clean up uncommitted inbound message so a subsequent retry can reprocess cleanly
+    await store.deleteUserMessage(payload.message_id).catch(() => {});
+    throw err;
   }
-
-  // 6. Load last N turns of user history for slot memory
-  const priorTexts = await store.getRecentUserMessages(
-    thread.id,
-    contextTurns,
-    payload.message_id,
-  );
-  const history: CoverageQaTurn[] = priorTexts.map((question) => ({ question }));
-  const slots = mergeQuestionSlots(history, payload.text);
-
-  // 7. Resolve active published plan version and run coverage agent
-  const planVersionId = await store.resolveActivePlanVersion({
-    preferredPlanVersionId: thread.last_plan_version_id,
-    text: payload.text,
-  });
-
-  let answer: CoverageAgentAnswer | null = null;
-  if (planVersionId) {
-    answer = await answerCoverage({
-      planVersionId,
-      question: payload.text,
-      history,
-      requestId,
-    });
-    if (answer && planVersionId !== thread.last_plan_version_id) {
-      await store.setThreadPlanVersion(thread.id, planVersionId);
-    }
-  }
-
-  // 8. Format WhatsApp-friendly Spanish plain text with strict abstain guard
-  const reply = formatWhatsAppReply(answer, slots);
-
-  // If answerCoverage did not run or returned null, still log the run to coverage_agent_runs
-  if (!answer) {
-    await persistRun(
-      {
-        question: payload.text,
-        history,
-        requestId,
-        planVersionId: planVersionId ?? undefined,
-      },
-      buildSyntheticRunAnswer({
-        requestId,
-        answer: reply,
-        abstained: true,
-        status: "abstained",
-        eventType: "whatsapp_no_plan_context",
-        eventMessage: "No se encontró versión de plan publicada para responder",
-        durationMs: Date.now() - started,
-      }),
-    );
-  }
-
-  // 9. Persist assistant reply
-  await store.insertAssistantMessage({
-    threadId: thread.id,
-    replyToMessageId: payload.message_id,
-    text: reply,
-  });
-
-  return { reply };
 }

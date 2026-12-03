@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WhatsAppMessageInFlightError } from "@/lib/whatsapp/agent";
 
 const handleWhatsAppMessageMock = vi.fn();
 const createSupabaseWhatsAppStoreMock = vi.fn();
 
-vi.mock("@/lib/whatsapp/agent", () => ({
-  handleWhatsAppMessage: (...args: unknown[]) =>
-    handleWhatsAppMessageMock(...args),
-}));
+vi.mock("@/lib/whatsapp/agent", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/whatsapp/agent")>();
+  return {
+    ...actual,
+    handleWhatsAppMessage: (...args: unknown[]) =>
+      handleWhatsAppMessageMock(...args),
+  };
+});
 
 vi.mock("@/lib/whatsapp/store", () => ({
   createSupabaseWhatsAppStore: () => createSupabaseWhatsAppStoreMock(),
@@ -114,13 +119,35 @@ describe("POST /api/whatsapp/agent", () => {
     expect(badTimestamp.status).toBe(400);
   });
 
+  it("returns 409 when a message_id is already in flight", async () => {
+    handleWhatsAppMessageMock.mockRejectedValueOnce(
+      new WhatsAppMessageInFlightError(),
+    );
+
+    const res = await POST(
+      makeJsonRequest(
+        {
+          from: "+593991234567",
+          message_id: "wamid.inflight",
+          text: "Precio Plan Salud Total hombre 35 Costa",
+          timestamp: "2026-12-03T17:00:00Z",
+        },
+        "Bearer test-whatsapp-api-key",
+      ),
+    );
+
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("message_in_flight");
+  });
+
   it("returns 200 { reply } on valid request with ISO or unix timestamp", async () => {
     const resIso = await POST(
       makeJsonRequest(
         {
           from: "+593991234567",
           message_id: "wamid.ok-1",
-          text: "Precio hombre 35 Costa",
+          text: "Precio Plan Salud Total hombre 35 Costa",
           timestamp: "2026-12-03T17:00:00Z",
         },
         "Bearer test-whatsapp-api-key",
@@ -136,7 +163,7 @@ describe("POST /api/whatsapp/agent", () => {
         {
           from: "+593991234567",
           message_id: "wamid.ok-2",
-          text: "Precio hombre 35 Costa",
+          text: "Precio Plan Salud Total hombre 35 Costa",
           timestamp: "1733245200",
         },
         "Bearer test-whatsapp-api-key",

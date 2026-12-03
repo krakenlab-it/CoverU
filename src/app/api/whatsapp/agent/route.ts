@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
 import { generateRequestId, REQUEST_ID_HEADER } from "@/lib/api/response";
 import { createLogger } from "@/lib/logging/logger";
-import { handleWhatsAppMessage } from "@/lib/whatsapp/agent";
+import {
+  handleWhatsAppMessage,
+  WhatsAppMessageInFlightError,
+} from "@/lib/whatsapp/agent";
 import { verifyWhatsAppBearerAuth } from "@/lib/whatsapp/auth";
 import { whatsAppAgentRequestSchema } from "@/lib/whatsapp/schema";
 import { createSupabaseWhatsAppStore } from "@/lib/whatsapp/store";
@@ -15,7 +18,11 @@ export async function POST(request: Request): Promise<NextResponse> {
   const auth = verifyWhatsAppBearerAuth(request);
   if (!auth.ok) {
     if (auth.status === 500) {
-      logger.error("WhatsApp agent auth env not configured", undefined, requestId);
+      logger.error(
+        "WhatsApp agent auth env not configured",
+        undefined,
+        requestId,
+      );
     }
     return NextResponse.json(
       { error: { code: auth.code, message: auth.message } },
@@ -74,6 +81,12 @@ export async function POST(request: Request): Promise<NextResponse> {
       headers: { [REQUEST_ID_HEADER]: requestId },
     });
   } catch (err) {
+    if (err instanceof WhatsAppMessageInFlightError) {
+      return NextResponse.json(
+        { error: { code: err.code, message: err.message } },
+        { status: 409, headers: { [REQUEST_ID_HEADER]: requestId } },
+      );
+    }
     logger.error(
       "WhatsApp agent handler error",
       { error: err instanceof Error ? err.message : "unknown" },
