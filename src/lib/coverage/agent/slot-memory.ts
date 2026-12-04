@@ -26,12 +26,26 @@ function overlaySlots(
   };
 }
 
+function hasSlotUpdate(parsed: ParsedQuestion): boolean {
+  return (
+    parsed.age != null ||
+    parsed.gender != null ||
+    parsed.region != null ||
+    parsed.grupoAsegurado != null ||
+    parsed.deductible != null ||
+    parsed.maternidad != null
+  );
+}
+
 function inferFollowUpIntent(
   question: string,
   current: ParsedQuestion,
   memory: ParsedQuestion,
 ): QuestionIntent {
   if (current.intent !== "unknown") return current.intent;
+  if (memory.intent !== "unknown" && hasSlotUpdate(current)) {
+    return memory.intent;
+  }
   if (!FOLLOW_UP_PATTERN.test(question)) return current.intent;
   if (memory.intent !== "unknown") return memory.intent;
   if (memory.age != null || current.age != null) return "price_quote";
