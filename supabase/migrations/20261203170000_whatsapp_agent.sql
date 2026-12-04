@@ -4,6 +4,8 @@
 --   * RLS is enabled on both tables with NO anon or authenticated policies.
 --   * All privileges are revoked from anon and authenticated; service_role has full access.
 --   * Inbound deduplication is enforced by UNIQUE(message_id) on whatsapp_messages.
+--   * Outbound deduplication is enforced by a partial UNIQUE index on reply_to_message_id for assistant rows.
+--   * Stale-run reclamation uses conditional compare-and-swap on claimed_at so created_at stays immutable.
 
 CREATE TABLE IF NOT EXISTS public.whatsapp_threads (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -26,18 +28,19 @@ CREATE TABLE IF NOT EXISTS public.whatsapp_messages (
   message_id TEXT UNIQUE,
   reply_to_message_id TEXT,
   provider_timestamp TIMESTAMPTZ,
+  claimed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 COMMENT ON TABLE public.whatsapp_messages IS
-  'Inbound and outbound messages for WhatsApp agent threads. Inbound message_id is globally unique for idempotent deduplication.';
+  'Inbound and outbound messages for WhatsApp agent threads. Inbound message_id is globally unique; claimed_at supports atomic stale-run reclamation without mutating created_at.';
 
 CREATE INDEX IF NOT EXISTS whatsapp_messages_thread_created_idx
   ON public.whatsapp_messages(thread_id, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS whatsapp_messages_reply_to_idx
+CREATE UNIQUE INDEX IF NOT EXISTS whatsapp_messages_assistant_reply_to_uidx
   ON public.whatsapp_messages(reply_to_message_id)
-  WHERE reply_to_message_id IS NOT NULL;
+  WHERE role = 'assistant' AND reply_to_message_id IS NOT NULL;
 
 ALTER TABLE public.whatsapp_threads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.whatsapp_messages ENABLE ROW LEVEL SECURITY;

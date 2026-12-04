@@ -15,6 +15,7 @@ import { toWhatsAppPlainText } from "@/lib/whatsapp/format";
 import {
   resolvePlanSelection,
   WHATSAPP_CONTEXT_TURNS,
+  type ClaimStaleInboundInput,
   type PlanVersionCandidate,
   type WhatsAppStore,
   type WhatsAppThread,
@@ -27,6 +28,7 @@ interface StoredMessage {
   messageId?: string;
   replyToMessageId?: string;
   providerTimestamp?: string;
+  claimedAt: string;
   createdAt: string;
 }
 
@@ -66,6 +68,7 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
     return {
       threadId: inbound.threadId,
       createdAt: inbound.createdAt,
+      claimedAt: inbound.claimedAt,
       replyText: reply ? reply.text : null,
     };
   }
@@ -108,24 +111,29 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
     if (this.messages.some((m) => m.messageId === input.messageId)) {
       return { inserted: false, duplicate: true };
     }
+    const now = this.nowIso();
     this.messages.push({
       threadId: input.threadId,
       role: "user",
       text: input.text,
       messageId: input.messageId,
       providerTimestamp: input.providerTimestamp,
-      createdAt: this.nowIso(),
+      claimedAt: now,
+      createdAt: now,
     });
     return { inserted: true, duplicate: false };
   }
 
-  async touchInboundMessage(messageId: string) {
+  async claimStaleInboundMessage(input: ClaimStaleInboundInput) {
     const target = this.messages.find(
-      (m) => m.role === "user" && m.messageId === messageId,
+      (m) => m.role === "user" && m.messageId === input.messageId,
     );
-    if (target) {
-      target.createdAt = this.nowIso();
+    if (!target || target.claimedAt !== input.previousClaimedAt) {
+      return false;
     }
+    // Atomic CAS on claimedAt only — never mutates createdAt
+    target.claimedAt = input.newClaimedAt;
+    return true;
   }
 
   async deleteUserMessage(messageId: string) {
@@ -139,13 +147,25 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
     replyToMessageId: string;
     text: string;
   }) {
+    if (
+      this.messages.some(
+        (m) =>
+          m.role === "assistant" &&
+          m.replyToMessageId === input.replyToMessageId,
+      )
+    ) {
+      return { inserted: false, duplicate: true };
+    }
+    const now = this.nowIso();
     this.messages.push({
       threadId: input.threadId,
       role: "assistant",
       text: input.text,
       replyToMessageId: input.replyToMessageId,
-      createdAt: this.nowIso(),
+      claimedAt: now,
+      createdAt: now,
     });
+    return { inserted: true, duplicate: false };
   }
 
   async getRecentUserMessages(
@@ -160,6 +180,7 @@ class InMemoryWhatsAppStore implements WhatsAppStore {
           m.role === "user" &&
           m.messageId !== excludeMessageId,
       )
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
       .slice(-limit)
       .map((m) => m.text);
   }
@@ -352,15 +373,26 @@ describe("WhatsApp agent orchestration", () => {
     ).toHaveLength(1);
   });
 
-  it("returns 409 WhatsAppMessageInFlightError when a recent run has no reply yet, then reprocesses once stale", async () => {
+  it("returns 409 WhatsAppMessageInFlightError when a recent run has no reply yet, then reprocesses once stale without altering createdAt", async () => {
     const store = new InMemoryWhatsAppStore();
     const thread = await store.upsertThread("+593991112255");
-    // Simulate a process that persisted the inbound message and is still running (or crashed before cleanup)
+    const originalCreatedAt = store.nowIso();
+
+    // Simulate a process that persisted the inbound message and crashed before cleanup
     await store.insertUserMessage({
       threadId: thread.id,
       messageId: "wamid.inflight-1",
       text: "Precio Plan Salud Total para hombre 35 Costa titular",
       providerTimestamp: "2026-12-03T17:00:00.000Z",
+    });
+
+    // A newer message arrives in the same thread 10s later
+    store.clockMs += 10_000;
+    await store.insertUserMessage({
+      threadId: thread.id,
+      messageId: "wamid.newer-msg",
+      text: "Mensaje posterior",
+      providerTimestamp: "2026-12-03T17:00:10.000Z",
     });
 
     const { answerCoverage, persistRun } = createHarnessRunner(
@@ -373,8 +405,7 @@ describe("WhatsApp agent orchestration", () => {
       timestamp: "2026-12-03T17:00:00.000Z",
     };
 
-    // 5 seconds later: still in flight -> 409
-    store.clockMs += 5_000;
+    // 10 seconds after original claim: still in flight -> 409
     await expect(
       handleWhatsAppMessage(payload, "req-inflight-1", {
         store,
@@ -385,7 +416,7 @@ describe("WhatsApp agent orchestration", () => {
     ).rejects.toBeInstanceOf(WhatsAppMessageInFlightError);
     expect(answerCoverage).not.toHaveBeenCalled();
 
-    // Past the in-flight window: stale run -> reprocess and return real reply
+    // Past the in-flight window: stale run -> conditionally reclaims claimedAt and reprocesses
     store.clockMs += WHATSAPP_IN_FLIGHT_WINDOW_MS;
     const recovered = await handleWhatsAppMessage(payload, "req-inflight-2", {
       store,
@@ -396,8 +427,123 @@ describe("WhatsApp agent orchestration", () => {
 
     expect(recovered.reply).toMatch(/\$92[,.]50/);
     expect(answerCoverage).toHaveBeenCalledTimes(1);
+
+    // Original createdAt is untouched so reclaimed message never jumps ahead of newer messages
+    const reclaimedRow = store.messages.find(
+      (m) => m.role === "user" && m.messageId === "wamid.inflight-1",
+    );
+    expect(reclaimedRow?.createdAt).toBe(originalCreatedAt);
+    expect(reclaimedRow?.claimedAt).toBe(store.nowIso());
+
+    const orderedHistory = await store.getRecentUserMessages(thread.id, 10);
+    expect(orderedHistory).toEqual([
+      "Precio Plan Salud Total para hombre 35 Costa titular",
+      "Mensaje posterior",
+    ]);
+  });
+
+  it("allows only one of two concurrent stale retries to reclaim and run the agent", async () => {
+    const store = new InMemoryWhatsAppStore();
+    const thread = await store.upsertThread("+593991112266");
+    await store.insertUserMessage({
+      threadId: thread.id,
+      messageId: "wamid.stale-race-1",
+      text: "Precio Plan Salud Total para hombre 35 Costa titular",
+      providerTimestamp: "2026-12-03T17:00:00.000Z",
+    });
+
+    // Advance past the 30s in-flight window so the message is stale
+    store.clockMs += WHATSAPP_IN_FLIGHT_WINDOW_MS + 5_000;
+
+    const { answerCoverage, persistRun } = createHarnessRunner(
+      buildContext(FIXTURE_TARIFFS),
+    );
+    const payload = {
+      from: "+593991112266",
+      message_id: "wamid.stale-race-1",
+      text: "Precio Plan Salud Total para hombre 35 Costa titular",
+      timestamp: "2026-12-03T17:00:00.000Z",
+    };
+
+    const [r1, r2] = await Promise.allSettled([
+      handleWhatsAppMessage(payload, "req-race-1", {
+        store,
+        answerCoverage,
+        persistRun,
+        now: () => store.clockMs,
+      }),
+      handleWhatsAppMessage(payload, "req-race-2", {
+        store,
+        answerCoverage,
+        persistRun,
+        now: () => store.clockMs,
+      }),
+    ]);
+
+    const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+    const rejected = [r1, r2].filter((r) => r.status === "rejected");
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    if (fulfilled[0]?.status === "fulfilled") {
+      expect(fulfilled[0].value.reply).toMatch(/\$92[,.]50/);
+    }
+    if (rejected[0]?.status === "rejected") {
+      expect(rejected[0].reason).toBeInstanceOf(WhatsAppMessageInFlightError);
+    }
+
+    // Exactly one coverage run and exactly one stored assistant reply
+    expect(answerCoverage).toHaveBeenCalledTimes(1);
     expect(
-      store.messages.filter((m) => m.messageId === "wamid.inflight-1"),
+      store.messages.filter(
+        (m) =>
+          m.role === "assistant" && m.replyToMessageId === "wamid.stale-race-1",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("treats a unique violation on assistant reply_to_message_id as a duplicate and returns the stored reply", async () => {
+    const store = new InMemoryWhatsAppStore();
+    const { answerCoverage: baseRunner, persistRun } = createHarnessRunner(
+      buildContext(FIXTURE_TARIFFS),
+    );
+
+    const payload = {
+      from: "+593991112277",
+      message_id: "wamid.assist-dup-1",
+      text: "Precio Plan Salud Total para hombre 35 Costa titular",
+      timestamp: "2026-12-03T17:00:00.000Z",
+    };
+
+    // Simulate another worker persisting the assistant reply right before this run inserts
+    const racingAnswer = vi.fn<
+      (input: CoverageQaInput) => Promise<CoverageAgentAnswer | null>
+    >(async (input) => {
+      const answer = await baseRunner(input);
+      const thread = store.threads.get(payload.from);
+      if (thread) {
+        await store.insertAssistantMessage({
+          threadId: thread.id,
+          replyToMessageId: payload.message_id,
+          text: "Respuesta canónica ya guardada.",
+        });
+      }
+      return answer;
+    });
+
+    const res = await handleWhatsAppMessage(payload, "req-assist-dup", {
+      store,
+      answerCoverage: racingAnswer,
+      persistRun,
+      now: () => store.clockMs,
+    });
+
+    expect(res).toEqual({ reply: "Respuesta canónica ya guardada." });
+    expect(
+      store.messages.filter(
+        (m) =>
+          m.role === "assistant" && m.replyToMessageId === "wamid.assist-dup-1",
+      ),
     ).toHaveLength(1);
   });
 
@@ -605,6 +751,7 @@ describe("WhatsApp agent orchestration", () => {
     expect(turn1.reply).not.toMatch(/\$\d/);
 
     // Turn 2: provides age and gender, reuses remembered thread plan, still missing region
+    store.clockMs += 1_000;
     const turn2 = await handleWhatsAppMessage(
       {
         from: "+593994445566",
@@ -619,6 +766,7 @@ describe("WhatsApp agent orchestration", () => {
     expect(turn2.reply).not.toMatch(/\$\d/);
 
     // Turn 3: provides region -> quotes exact tool price ($92.50 / $92,50)
+    store.clockMs += 1_000;
     const turn3 = await handleWhatsAppMessage(
       {
         from: "+593994445566",
@@ -699,6 +847,7 @@ describe("WhatsApp agent orchestration", () => {
 
     const phone = "+593997778899";
     for (let i = 1; i <= WHATSAPP_CONTEXT_TURNS + 4; i++) {
+      store.clockMs += 1_000;
       await handleWhatsAppMessage(
         {
           from: phone,

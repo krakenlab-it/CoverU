@@ -50,13 +50,41 @@ export interface WhatsAppAgentDeps {
 }
 
 function isMessageInFlight(
-  createdAtIso: string,
+  claimedAtIso: string,
   nowMs: number,
   windowMs: number,
 ): boolean {
-  const createdMs = Date.parse(createdAtIso);
-  if (Number.isNaN(createdMs)) return false;
-  return nowMs - createdMs < windowMs;
+  const claimedMs = Date.parse(claimedAtIso);
+  if (Number.isNaN(claimedMs)) return false;
+  return nowMs - claimedMs < windowMs;
+}
+
+async function claimOrThrowInFlight(
+  store: WhatsAppStore,
+  messageId: string,
+  previousClaimedAt: string,
+  nowMs: number,
+): Promise<void> {
+  const claimed = await store.claimStaleInboundMessage({
+    messageId,
+    previousClaimedAt,
+    newClaimedAt: new Date(nowMs).toISOString(),
+  });
+  if (!claimed) {
+    throw new WhatsAppMessageInFlightError();
+  }
+}
+
+async function persistAssistantReplyOrDuplicate(
+  store: WhatsAppStore,
+  input: { threadId: string; replyToMessageId: string; text: string },
+): Promise<string> {
+  const inserted = await store.insertAssistantMessage(input);
+  if (inserted.duplicate) {
+    const existing = await store.findInboundMessage(input.replyToMessageId);
+    return existing?.replyText ?? input.text;
+  }
+  return input.text;
 }
 
 function buildSyntheticRunAnswer(args: {
@@ -121,16 +149,21 @@ export async function handleWhatsAppMessage(
   // 2. Ensure thread exists for phone (`from`)
   const thread = await store.upsertThread(payload.from);
 
-  // 3. Acquire or reclaim the inbound message row
+  // 3. Acquire or conditionally reclaim the inbound message row without touching created_at
   if (existing) {
     if (thread.human_handoff) {
       return { reply: "" };
     }
-    if (isMessageInFlight(existing.createdAt, now(), inFlightWindowMs)) {
+    const nowMs = now();
+    if (isMessageInFlight(existing.claimedAt, nowMs, inFlightWindowMs)) {
       throw new WhatsAppMessageInFlightError();
     }
-    // Stale/abandoned prior run: reclaim timestamp and reprocess
-    await store.touchInboundMessage(payload.message_id);
+    await claimOrThrowInFlight(
+      store,
+      payload.message_id,
+      existing.claimedAt,
+      nowMs,
+    );
   } else {
     const inserted = await store.insertUserMessage({
       threadId: thread.id,
@@ -147,13 +180,19 @@ export async function handleWhatsAppMessage(
       if (thread.human_handoff) {
         return { reply: "" };
       }
+      const nowMs = now();
       if (
         !deduped ||
-        isMessageInFlight(deduped.createdAt, now(), inFlightWindowMs)
+        isMessageInFlight(deduped.claimedAt, nowMs, inFlightWindowMs)
       ) {
         throw new WhatsAppMessageInFlightError();
       }
-      await store.touchInboundMessage(payload.message_id);
+      await claimOrThrowInFlight(
+        store,
+        payload.message_id,
+        deduped.claimedAt,
+        nowMs,
+      );
     }
   }
 
@@ -183,12 +222,12 @@ export async function handleWhatsAppMessage(
           durationMs: Math.max(0, now() - started),
         }),
       );
-      await store.insertAssistantMessage({
+      const storedReply = await persistAssistantReplyOrDuplicate(store, {
         threadId: thread.id,
         replyToMessageId: payload.message_id,
         text: reply,
       });
-      return { reply };
+      return { reply: storedReply };
     }
 
     // 6. Load last N turns of user history for slot memory
@@ -237,12 +276,12 @@ export async function handleWhatsAppMessage(
         }),
       );
 
-      await store.insertAssistantMessage({
+      const storedReply = await persistAssistantReplyOrDuplicate(store, {
         threadId: thread.id,
         replyToMessageId: payload.message_id,
         text: reply,
       });
-      return { reply };
+      return { reply: storedReply };
     }
 
     const answer = await answerCoverage({
@@ -279,14 +318,14 @@ export async function handleWhatsAppMessage(
       );
     }
 
-    // 9. Persist assistant reply
-    await store.insertAssistantMessage({
+    // 9. Persist assistant reply (unique violation on partial index returns stored duplicate)
+    const storedReply = await persistAssistantReplyOrDuplicate(store, {
       threadId: thread.id,
       replyToMessageId: payload.message_id,
       text: reply,
     });
 
-    return { reply };
+    return { reply: storedReply };
   } catch (err) {
     // Clean up uncommitted inbound message so a subsequent retry can reprocess cleanly
     await store.deleteUserMessage(payload.message_id).catch(() => {});

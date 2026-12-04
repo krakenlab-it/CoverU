@@ -12,6 +12,7 @@ export interface WhatsAppThread {
 export interface InboundMessageLookup {
   threadId: string;
   createdAt: string;
+  claimedAt: string;
   replyText: string | null;
 }
 
@@ -22,9 +23,15 @@ export interface InsertUserMessageInput {
   providerTimestamp: string;
 }
 
-export interface InsertUserMessageResult {
+export interface InsertWriteResult {
   inserted: boolean;
   duplicate: boolean;
+}
+
+export interface ClaimStaleInboundInput {
+  messageId: string;
+  previousClaimedAt: string;
+  newClaimedAt: string;
 }
 
 export interface PlanMatchOption {
@@ -43,16 +50,14 @@ export interface WhatsAppStore {
   upsertThread(phone: string): Promise<WhatsAppThread>;
   setThreadHandoff(threadId: string, humanHandoff: boolean): Promise<void>;
   setThreadPlanVersion(threadId: string, planVersionId: string): Promise<void>;
-  insertUserMessage(
-    input: InsertUserMessageInput,
-  ): Promise<InsertUserMessageResult>;
-  touchInboundMessage(messageId: string): Promise<void>;
+  insertUserMessage(input: InsertUserMessageInput): Promise<InsertWriteResult>;
+  claimStaleInboundMessage(input: ClaimStaleInboundInput): Promise<boolean>;
   deleteUserMessage(messageId: string): Promise<void>;
   insertAssistantMessage(input: {
     threadId: string;
     replyToMessageId: string;
     text: string;
-  }): Promise<void>;
+  }): Promise<InsertWriteResult>;
   getRecentUserMessages(
     threadId: string,
     limit: number,
@@ -223,7 +228,7 @@ export function createSupabaseWhatsAppStore(): WhatsAppStore | null {
     async findInboundMessage(messageId: string) {
       const { data: inbound, error } = await supabase
         .from("whatsapp_messages")
-        .select("thread_id, created_at")
+        .select("thread_id, created_at, claimed_at")
         .eq("message_id", messageId)
         .maybeSingle();
 
@@ -250,6 +255,7 @@ export function createSupabaseWhatsAppStore(): WhatsAppStore | null {
       return {
         threadId: inbound.thread_id as string,
         createdAt: inbound.created_at as string,
+        claimedAt: inbound.claimed_at as string,
         replyText: reply ? (reply.text as string) : null,
       };
     },
@@ -325,15 +331,19 @@ export function createSupabaseWhatsAppStore(): WhatsAppStore | null {
       return { inserted: true, duplicate: false };
     },
 
-    async touchInboundMessage(messageId: string) {
-      const { error } = await supabase
+    async claimStaleInboundMessage(input: ClaimStaleInboundInput) {
+      const { data, error } = await supabase
         .from("whatsapp_messages")
-        .update({ created_at: new Date().toISOString() })
-        .eq("message_id", messageId);
+        .update({ claimed_at: input.newClaimedAt })
+        .eq("message_id", input.messageId)
+        .eq("claimed_at", input.previousClaimedAt)
+        .select("id");
 
       if (error) {
-        throw new Error(`whatsapp_messages touch failed: ${error.message}`);
+        throw new Error(`whatsapp_messages claim failed: ${error.message}`);
       }
+
+      return Array.isArray(data) && data.length > 0;
     },
 
     async deleteUserMessage(messageId: string) {
@@ -360,10 +370,15 @@ export function createSupabaseWhatsAppStore(): WhatsAppStore | null {
       });
 
       if (error) {
+        if (error.code === "23505") {
+          return { inserted: false, duplicate: true };
+        }
         throw new Error(
           `whatsapp_messages assistant insert failed: ${error.message}`,
         );
       }
+
+      return { inserted: true, duplicate: false };
     },
 
     async getRecentUserMessages(

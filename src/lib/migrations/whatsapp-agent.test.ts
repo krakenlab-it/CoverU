@@ -50,12 +50,16 @@ describe("whatsapp_agent migration (KAN-246/248)", () => {
     );
   });
 
-  it("enforces unique phone per thread, human_handoff flag, and unique message_id", () => {
+  it("enforces unique phone per thread, human_handoff flag, claimed_at, unique message_id, and partial unique assistant reply_to_message_id", () => {
     const sql = migrationSql();
 
     expect(sql).toMatch(/phone TEXT NOT NULL UNIQUE/);
     expect(sql).toMatch(/human_handoff BOOLEAN NOT NULL DEFAULT false/);
     expect(sql).toMatch(/message_id TEXT UNIQUE/);
+    expect(sql).toMatch(/claimed_at TIMESTAMPTZ NOT NULL DEFAULT now\(\)/);
     expect(sql).toMatch(/role TEXT NOT NULL CHECK \(role IN \('user', 'assistant'\)\)/);
+    expect(sql).toMatch(
+      /CREATE UNIQUE INDEX IF NOT EXISTS whatsapp_messages_assistant_reply_to_uidx\s+ON public\.whatsapp_messages\(reply_to_message_id\)\s+WHERE role = 'assistant' AND reply_to_message_id IS NOT NULL;/,
+    );
   });
 });
