@@ -1,0 +1,276 @@
+{
+  "name": "CoverU WhatsApp agent v1",
+  "description": "WhatsApp Business Cloud -> CoverU POST /api/whatsapp/agent -> reply on WhatsApp. Make is only the pipe; the conversation brain, threads and dedupe live in CoverU.",
+  "flow": [
+    {
+      "id": 1,
+      "module": "whatsapp-business-cloud:watchEvents",
+      "version": 1,
+      "parameters": {
+        "__IMTHOOK__": 0
+      },
+      "mapper": {},
+      "metadata": {
+        "designer": {
+          "x": 0,
+          "y": 0
+        },
+        "restore": {
+          "parameters": {
+            "__IMTHOOK__": {
+              "label": "CoverU WhatsApp inbound",
+              "data": {
+                "editable": "false"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "__IMTHOOK__",
+            "type": "hook:whatsapp-business-cloud2",
+            "label": "Webhook",
+            "required": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "module": "util:SetVariable2",
+      "version": 1,
+      "parameters": {},
+      "mapper": {
+        "name": "BASE_URL",
+        "scope": "roundtrip",
+        "value": "https://REPLACE_WITH_COVERU_HOST"
+      },
+      "metadata": {
+        "designer": {
+          "x": 300,
+          "y": -150
+        },
+        "restore": {
+          "expect": {
+            "scope": {
+              "label": "One cycle"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "type": "text",
+            "label": "Variable name",
+            "required": true
+          },
+          {
+            "name": "scope",
+            "type": "select",
+            "label": "Variable lifetime",
+            "required": true,
+            "validate": {
+              "enum": ["roundtrip", "execution"]
+            }
+          },
+          {
+            "name": "value",
+            "type": "any",
+            "label": "Variable value"
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "module": "http:MakeRequest",
+      "version": 4,
+      "parameters": {
+        "authenticationType": "apiKey",
+        "apiKeyKeychain": 0,
+        "tlsType": ""
+      },
+      "filter": {
+        "name": "Inbound text message with a body",
+        "conditions": [
+          [
+            {
+              "a": "{{1.messages[].type}}",
+              "b": "text",
+              "o": "text:equal"
+            },
+            {
+              "a": "{{1.messages[].text.body}}",
+              "b": "",
+              "o": "text:notequal"
+            }
+          ]
+        ]
+      },
+      "mapper": {
+        "url": "{{2.BASE_URL}}/api/whatsapp/agent",
+        "method": "post",
+        "headers": [],
+        "contentType": "json",
+        "inputMethod": "jsonString",
+        "jsonStringBodyContent": "{\"from\":{{toJSON(1.messages[].from)}},\"message_id\":{{toJSON(1.messages[].id)}},\"text\":{{toJSON(1.messages[].text.body)}},\"timestamp\":{{toJSON(1.messages[].timestamp)}}}",
+        "parseResponse": true,
+        "stopOnHttpError": true,
+        "allowRedirects": true,
+        "shareCookies": false,
+        "requestCompressedContent": false,
+        "timeout": 90
+      },
+      "metadata": {
+        "designer": {
+          "x": 600,
+          "y": 0
+        },
+        "restore": {
+          "expect": {
+            "method": {
+              "mode": "chose",
+              "label": "POST"
+            },
+            "contentType": {
+              "label": "application/json"
+            },
+            "inputMethod": {
+              "label": "JSON string"
+            },
+            "headers": {
+              "mode": "chose",
+              "items": [null]
+            },
+            "parseResponse": {
+              "mode": "chose"
+            },
+            "stopOnHttpError": {
+              "mode": "chose"
+            },
+            "allowRedirects": {
+              "mode": "chose"
+            },
+            "shareCookies": {
+              "mode": "chose"
+            },
+            "requestCompressedContent": {
+              "mode": "chose"
+            }
+          },
+          "parameters": {
+            "authenticationType": {
+              "label": "API key"
+            },
+            "tlsType": {
+              "label": "Empty"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "authenticationType",
+            "type": "select",
+            "label": "Authentication type",
+            "required": true,
+            "validate": {
+              "enum": ["noAuth", "apiKey", "basicAuth", "oAuth"]
+            }
+          },
+          {
+            "name": "apiKeyKeychain",
+            "type": "keychain:apikeyauth",
+            "label": "Credentials",
+            "required": true
+          },
+          {
+            "name": "tlsType",
+            "type": "select",
+            "label": "Transport layer security (TLS)",
+            "validate": {
+              "enum": ["mTls", "tls"]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "module": "whatsapp-business-cloud:sendMessage",
+      "version": 1,
+      "parameters": {
+        "__IMTCONN__": 0
+      },
+      "filter": {
+        "name": "Reply is non-empty",
+        "conditions": [
+          [
+            {
+              "a": "{{3.data.reply}}",
+              "b": "",
+              "o": "text:notequal"
+            }
+          ]
+        ]
+      },
+      "mapper": {
+        "to": "{{1.messages[].from}}",
+        "type": "text",
+        "text": {
+          "body": "{{3.data.reply}}"
+        },
+        "context": {
+          "message_id": "{{1.messages[].id}}"
+        }
+      },
+      "metadata": {
+        "designer": {
+          "x": 900,
+          "y": 0
+        },
+        "restore": {
+          "expect": {
+            "type": {
+              "label": "Text"
+            }
+          },
+          "parameters": {
+            "__IMTCONN__": {
+              "label": "CoverU WhatsApp Business Cloud",
+              "data": {
+                "scoped": "true",
+                "connection": "whatsapp-business-cloud"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "__IMTCONN__",
+            "type": "account:whatsapp-business-cloud",
+            "label": "Connection",
+            "required": true
+          }
+        ]
+      }
+    }
+  ],
+  "metadata": {
+    "instant": true,
+    "version": 1,
+    "designer": {
+      "orphans": []
+    },
+    "scenario": {
+      "dlq": false,
+      "dataloss": false,
+      "maxErrors": 3,
+      "autoCommit": true,
+      "roundtrips": 1,
+      "sequential": false,
+      "confidential": false,
+      "freshVariables": false,
+      "autoCommitTriggerLast": true
+    }
+  }
+}

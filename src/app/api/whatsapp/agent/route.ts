@@ -11,6 +11,9 @@ import { createSupabaseWhatsAppStore } from "@/lib/whatsapp/store";
 
 const logger = createLogger("api.whatsapp.agent");
 
+// The coverage agent runs several tool calls before replying; Make waits up to 90 s.
+export const maxDuration = 60;
+
 export async function POST(request: Request): Promise<NextResponse> {
   const requestId =
     request.headers.get(REQUEST_ID_HEADER) ?? generateRequestId();
