@@ -98,6 +98,7 @@ These modules validate contracts only — they do not implement Mike's cleaning 
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `API_KEY_PEPPER`
 - `HEALTH_DATA_ENCRYPTION_KEY` (server-only keyring, `<keyId>:<32-byte secret>`, comma-separated to rotate; see Health data below)
+- `COVERU_API_KEY` (server-only, Vercel Production and Preview)
 - `API_RATE_LIMIT`
 - `API_RATE_WINDOW_MS`
 - `COVERAGE_QA_PROVIDER`
