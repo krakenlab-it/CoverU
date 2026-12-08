@@ -49,6 +49,17 @@ function collectStrings(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
+/**
+ * Replaces each `{{toJSON(...)}}` mapping (one level of nested parens, which covers
+ * `toJSON(formatDate(x; "X"))`) with a fixed placeholder so the body can be parsed.
+ */
+function stripMappings(jsonStringBody: string): string {
+  return jsonStringBody.replace(
+    /\{\{toJSON\(((?:[^()]|\([^()]*\))*)\)\}\}/g,
+    '"__MAPPED__"',
+  );
+}
+
 describe("Make blueprint (integrations/make)", () => {
   it("parses as JSON and keeps the module order Make needs", () => {
     const blueprint = loadBlueprint();
@@ -78,10 +89,7 @@ describe("Make blueprint (integrations/make)", () => {
     expect(mapper.timeout).toBe(90);
 
     const body = JSON.parse(
-      String(mapper.jsonStringBodyContent).replace(
-        /\{\{toJSON\(([^)]+)\)\}\}/g,
-        '"__MAPPED__"',
-      ),
+      stripMappings(String(mapper.jsonStringBodyContent)),
     ) as Record<string, string>;
 
     expect(Object.keys(body).sort()).toEqual([

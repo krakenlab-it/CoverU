@@ -113,7 +113,7 @@
         "headers": [],
         "contentType": "json",
         "inputMethod": "jsonString",
-        "jsonStringBodyContent": "{\"from\":{{toJSON(1.messages[].from)}},\"message_id\":{{toJSON(1.messages[].id)}},\"text\":{{toJSON(1.messages[].text.body)}},\"timestamp\":{{toJSON(1.messages[].timestamp)}}}",
+        "jsonStringBodyContent": "{\"from\":{{toJSON(1.messages[].from)}},\"message_id\":{{toJSON(1.messages[].id)}},\"text\":{{toJSON(1.messages[].text.body)}},\"timestamp\":{{toJSON(formatDate(1.messages[].timestamp; \"X\"))}}}",
         "parseResponse": true,
         "stopOnHttpError": true,
         "allowRedirects": true,
